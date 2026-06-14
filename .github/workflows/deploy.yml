@@ -1,0 +1,90 @@
+# 部署工作流：push 到 master 自动构建并通过 rsync 发布到服务器
+# 详细配置见 deploy/README.md
+name: Deploy
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch: # 允许在 Actions 页面手动触发
+
+# 同一分支的部署串行排队，避免并发冲突
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          echo "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          {
+            echo "Host deploy-target"
+            echo "  HostName $DEPLOY_HOST"
+            echo "  User $DEPLOY_USER"
+            echo "  IdentityFile ~/.ssh/deploy_key"
+            echo "  StrictHostKeyChecking accept-new"
+            echo "  IdentitiesOnly yes"
+          } > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+          # 预连接，把 host key 写入 known_hosts
+          ssh deploy-target "echo connected"
+
+      - name: Deploy
+        env:
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          set -e
+          RELEASE_NAME="$(date -u +%Y%m%d-%H%M%S)-${GITHUB_SHA::7}"
+          RELEASE_PATH="$DEPLOY_PATH/releases/$RELEASE_NAME"
+
+          echo "==> 发布版本: $RELEASE_NAME"
+
+          # 1. 创建本次 release 目录
+          ssh deploy-target "mkdir -p '$RELEASE_PATH'"
+
+          # 2. rsync 上传构建产物（--delete 保证目录干净）
+          rsync -az --delete dist/ "deploy-target:$RELEASE_PATH/"
+
+          # 3. 原子切换软链接（零停机）
+          ssh deploy-target "ln -sfn '$RELEASE_PATH' '$DEPLOY_PATH/current'"
+
+          # 4. 清理旧 release，只保留最近 5 个
+          ssh deploy-target "cd '$DEPLOY_PATH/releases' && ls -1t | tail -n +6 | xargs -r rm -rf"
+
+          echo "==> 部署完成"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### 部署 ${{ job.status == 'success' && '成功 ✅' || '失败 ❌' }}"
+            echo ""
+            echo "- 版本: \`${GITHUB_SHA::7}\`"
+            echo "- 触发: ${{ github.event_name }}"
+            echo "- 服务器: \`${{ secrets.DEPLOY_HOST }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
